@@ -60,13 +60,39 @@ not all-time totals. Each section says whether more records are available.
 
 ### Account Status
 
-Show whether charges and payouts are enabled, capability states, and any
-verification requirements or deadlines:
+Show the configured test/live mode and key type (without exposing the key),
+whether charges and payouts are enabled, capability states, and any verification
+requirements or deadlines:
 
 ```bash
 ./stripemanager.py account status
 ./stripemanager.py account status -os json
 ```
+
+### Account Checkup
+
+Run an opinionated, read-only health check and get a concise list of items that
+are healthy, informational, warnings, or require action:
+
+```bash
+./stripemanager.py checkup
+./stripemanager.py checkup --limit 50
+./stripemanager.py checkup -os json -o stripe-checkup.json
+```
+
+The checkup covers:
+
+- Test versus live mode and restricted versus unrestricted key type
+- Account onboarding, charge processing, card-payment capability, and payouts
+- Currently due, past-due, or invalid verification requirements
+- Recent payment errors and unhealthy subscription/invoice states
+- Disputes requiring a response, including evidence deadlines
+- Disabled webhook endpoints
+
+Payment, billing, dispute, and webhook checks inspect the latest 20 records by
+default. This keeps the command quick and useful for operational triage; it is
+not an all-time audit. A restricted key without access to one resource produces
+an `unknown` check instead of hiding results from the other checks.
 
 ## Commands
 

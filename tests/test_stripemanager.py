@@ -57,8 +57,27 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(seen['type'], 'charge')
         self.assertEqual(seen['limit'], 10)
 
+    def test_checkup_command_is_available(self):
+        seen = {}
+
+        def fake_checkup(args):
+            seen.update(vars(args))
+
+        with patch.object(stripemanager, 'get_checkup', fake_checkup):
+            result = stripemanager.main(['checkup', '--limit', '25'])
+
+        self.assertEqual(result, 0)
+        self.assertEqual(seen['limit'], 25)
+
 
 class SerializationTests(unittest.TestCase):
+    @patch.dict(os.environ, {'STRIPE_API_KEY': 'rk_live_redacted'}, clear=True)
+    def test_api_key_context_reports_mode_without_exposing_key(self):
+        self.assertEqual(
+            stripemanager.api_key_context(),
+            {'mode': 'live', 'key_type': 'restricted'},
+        )
+
     def test_account_status_surfaces_blocking_requirements(self):
         account = obj(
             id='acct_123',
@@ -130,6 +149,51 @@ class OverviewTests(unittest.TestCase):
         self.assertFalse(captured['account']['available'])
         self.assertTrue(captured['balance']['available'])
         self.assertTrue(captured['catalog']['available'])
+
+
+class CheckupTests(unittest.TestCase):
+    @patch.dict(os.environ, {'STRIPE_API_KEY': 'rk_live_redacted'}, clear=True)
+    def test_checkup_surfaces_card_and_dispute_actions(self):
+        args = obj(limit=10, output_format='json', output_file=None)
+        account = obj(
+            id='acct_123', country='US', default_currency='usd', type='standard',
+            details_submitted=True, charges_enabled=True, payouts_enabled=True,
+            capabilities={'card_payments': 'inactive'}, business_profile=obj(name='Example'),
+            requirements=obj(
+                disabled_reason=None, current_deadline=None, currently_due=[], eventually_due=[],
+                past_due=[], pending_verification=[], errors=[],
+            ),
+        )
+        empty = obj(data=[], has_more=False)
+        dispute = obj(
+            id='dp_123', status='needs_response',
+            evidence_details=obj(due_by=1_700_000_000),
+        )
+        captured = {}
+
+        with patch.object(
+            stripemanager.stripe.Account, 'retrieve', return_value=account
+        ), patch.object(
+            stripemanager.stripe.PaymentIntent, 'list', return_value=empty
+        ), patch.object(
+            stripemanager.stripe.Subscription, 'list', return_value=empty
+        ), patch.object(
+            stripemanager.stripe.Invoice, 'list', return_value=empty
+        ), patch.object(
+            stripemanager.stripe.Dispute, 'list', return_value=obj(data=[dispute], has_more=False)
+        ), patch.object(
+            stripemanager.stripe.WebhookEndpoint, 'list', return_value=empty
+        ), patch.object(
+            stripemanager, 'output_result', side_effect=lambda data, *_: captured.update(data)
+        ):
+            stripemanager.get_checkup(args)
+
+        checks = {check['id']: check for check in captured['checks']}
+        self.assertEqual(captured['mode'], 'live')
+        self.assertEqual(captured['overall'], 'action_required')
+        self.assertEqual(checks['charges']['status'], 'pass')
+        self.assertEqual(checks['card_payments']['status'], 'action_required')
+        self.assertEqual(checks['disputes']['status'], 'action_required')
 
 
 if __name__ == '__main__':

@@ -42,6 +42,25 @@ def init_stripe():
     return True
 
 
+def api_key_context() -> dict:
+    """Describe the configured key without ever exposing the key itself."""
+    api_key = os.environ.get('STRIPE_API_KEY') or os.environ.get('STRIPE_SECRET_KEY') or ''
+    if api_key.startswith(('sk_test_', 'rk_test_')):
+        mode = 'test'
+    elif api_key.startswith(('sk_live_', 'rk_live_')):
+        mode = 'live'
+    else:
+        mode = 'unknown'
+
+    if api_key.startswith('rk_'):
+        key_type = 'restricted'
+    elif api_key.startswith('sk_'):
+        key_type = 'secret'
+    else:
+        key_type = 'unknown'
+    return {'mode': mode, 'key_type': key_type}
+
+
 def parse_bool(value: str) -> bool:
     """Parse a human-friendly boolean for command-line filters."""
     normalized = value.lower()
@@ -1150,7 +1169,10 @@ def serialize_account_status(account: Any) -> dict:
     else:
         capabilities = dict(capabilities) if capabilities else {}
 
+    key_context = api_key_context()
     return {
+        'mode': key_context['mode'],
+        'key_type': key_context['key_type'],
         'health': health,
         'id': field(account, 'id'),
         'business_name': field(business_profile, 'name'),
@@ -1178,6 +1200,259 @@ def get_account_status(args):
     init_stripe()
     account = stripe.Account.retrieve()
     output_result(serialize_account_status(account), args.output_format, args.output_file)
+
+
+def build_check(check_id: str, status: str, message: str, details: Any = None) -> dict:
+    """Create one consistently shaped checkup result."""
+    result = {'id': check_id, 'status': status, 'message': message}
+    if details not in (None, [], {}):
+        result['details'] = details
+    return result
+
+
+def summarize_checkup(checks: list) -> dict:
+    """Calculate the overall result and status totals for a checkup."""
+    counts = Counter(check['status'] for check in checks)
+    if counts['action_required']:
+        overall = 'action_required'
+    elif counts['warning']:
+        overall = 'warning'
+    elif counts['unknown']:
+        overall = 'incomplete'
+    else:
+        overall = 'healthy'
+    return {'overall': overall, 'counts': dict(counts)}
+
+
+def get_checkup(args):
+    """Run read-only checks and identify issues that may need attention."""
+    init_stripe()
+    limit = args.limit
+    checks = []
+    key_context = api_key_context()
+
+    mode = key_context['mode']
+    if mode == 'live':
+        checks.append(build_check(
+            'mode', 'pass', 'Using live mode; API results represent real customers and payments.'
+        ))
+    elif mode == 'test':
+        checks.append(build_check(
+            'mode', 'info', 'Using test mode; no real card payments are processed in this mode.'
+        ))
+    else:
+        checks.append(build_check(
+            'mode', 'unknown', 'Could not determine test or live mode from the configured key.'
+        ))
+
+    try:
+        account = stripe.Account.retrieve()
+        account_status = serialize_account_status(account)
+        checks.append(build_check('api_connection', 'pass', 'Connected to the Stripe API.'))
+
+        if account_status['details_submitted'] is False:
+            checks.append(build_check(
+                'account_details', 'action_required',
+                'Stripe account onboarding details have not been fully submitted.'
+            ))
+        elif account_status['details_submitted'] is True:
+            checks.append(build_check(
+                'account_details', 'pass', 'Stripe account onboarding details are submitted.'
+            ))
+        else:
+            checks.append(build_check(
+                'account_details', 'unknown', 'Account detail status was not returned by Stripe.'
+            ))
+
+        if account_status['charges_enabled'] is True:
+            checks.append(build_check(
+                'charges', 'pass', 'Stripe reports that this account can process charges.'
+            ))
+        elif account_status['charges_enabled'] is False:
+            checks.append(build_check(
+                'charges', 'action_required', 'Stripe has disabled charge processing.'
+            ))
+        else:
+            checks.append(build_check(
+                'charges', 'unknown', 'Charge-processing status was not returned by Stripe.'
+            ))
+
+        card_status = account_status['capabilities'].get('card_payments')
+        if card_status == 'active':
+            checks.append(build_check(
+                'card_payments', 'pass', 'Credit and debit card payment capability is active.'
+            ))
+        elif card_status == 'pending':
+            checks.append(build_check(
+                'card_payments', 'warning', 'Card payment capability is pending Stripe review.'
+            ))
+        elif card_status == 'inactive':
+            checks.append(build_check(
+                'card_payments', 'action_required', 'Card payment capability is inactive.'
+            ))
+        else:
+            checks.append(build_check(
+                'card_payments', 'unknown',
+                'Stripe did not return a card_payments capability for this account.'
+            ))
+
+        if account_status['payouts_enabled'] is True:
+            checks.append(build_check('payouts', 'pass', 'Payouts are enabled.'))
+        elif account_status['payouts_enabled'] is False:
+            checks.append(build_check(
+                'payouts', 'action_required', 'Payouts are disabled; funds cannot be paid out.'
+            ))
+        else:
+            checks.append(build_check(
+                'payouts', 'unknown', 'Payout status was not returned by Stripe.'
+            ))
+
+        requirements = account_status['requirements']
+        due = requirements['currently_due']
+        past_due = requirements['past_due']
+        requirement_errors = requirements['errors']
+        if requirements['disabled_reason'] or past_due or requirement_errors:
+            checks.append(build_check(
+                'requirements', 'action_required',
+                'Stripe account requirements need attention.',
+                {
+                    'disabled_reason': requirements['disabled_reason'],
+                    'deadline': requirements['current_deadline'],
+                    'currently_due': due,
+                    'past_due': past_due,
+                    'errors': requirement_errors,
+                },
+            ))
+        elif due:
+            checks.append(build_check(
+                'requirements', 'warning',
+                'Stripe requires additional information by the displayed deadline.',
+                {'deadline': requirements['current_deadline'], 'currently_due': due},
+            ))
+        elif requirements['pending_verification']:
+            checks.append(build_check(
+                'requirements', 'info', 'Stripe is verifying submitted account information.',
+                {'pending_verification': requirements['pending_verification']},
+            ))
+        else:
+            checks.append(build_check(
+                'requirements', 'pass', 'No currently due or past-due account requirements.'
+            ))
+    except Exception as exc:
+        checks.append(build_check(
+            'api_connection', 'unknown',
+            f"Could not inspect account capabilities: {api_error_message(exc)}"
+        ))
+
+    def inspect_resource(check_id, label, callback):
+        try:
+            callback()
+        except Exception as exc:
+            checks.append(build_check(
+                check_id, 'unknown', f"Could not inspect {label}: {api_error_message(exc)}"
+            ))
+
+    def inspect_payments():
+        intents = field(stripe.PaymentIntent.list(limit=limit), 'data', [])
+        failed = [
+            field(intent, 'id') for intent in intents
+            if field(intent, 'last_payment_error') is not None
+        ]
+        if failed:
+            checks.append(build_check(
+                'recent_payments', 'warning',
+                f"{len(failed)} of {len(intents)} sampled payment intents have a recent error.",
+                {'payment_intent_ids': failed},
+            ))
+        else:
+            checks.append(build_check(
+                'recent_payments', 'pass',
+                f"No payment errors found in {len(intents)} sampled payment intents."
+            ))
+
+    def inspect_billing():
+        subscriptions = field(stripe.Subscription.list(status='all', limit=limit), 'data', [])
+        problem_subscriptions = [
+            field(subscription, 'id') for subscription in subscriptions
+            if field(subscription, 'status') in ('past_due', 'unpaid', 'incomplete')
+        ]
+        invoices = field(stripe.Invoice.list(limit=limit), 'data', [])
+        problem_invoices = [
+            field(invoice, 'id') for invoice in invoices
+            if field(invoice, 'status') == 'uncollectible'
+            or (
+                field(invoice, 'status') == 'open'
+                and field(invoice, 'due_date')
+                and field(invoice, 'due_date') < datetime.now().timestamp()
+            )
+        ]
+        if problem_subscriptions or problem_invoices:
+            checks.append(build_check(
+                'billing', 'warning', 'Recent billing records need review.',
+                {
+                    'subscription_ids': problem_subscriptions,
+                    'invoice_ids': problem_invoices,
+                },
+            ))
+        else:
+            checks.append(build_check(
+                'billing', 'pass',
+                f"No issues found in {len(subscriptions)} subscriptions and {len(invoices)} invoices sampled."
+            ))
+
+    def inspect_disputes():
+        disputes = field(stripe.Dispute.list(limit=limit), 'data', [])
+        needing_response = []
+        for dispute in disputes:
+            if field(dispute, 'status') in ('needs_response', 'warning_needs_response'):
+                evidence = field(dispute, 'evidence_details', {}) or {}
+                needing_response.append({
+                    'id': field(dispute, 'id'),
+                    'due_by': format_timestamp(field(evidence, 'due_by')),
+                })
+        if needing_response:
+            checks.append(build_check(
+                'disputes', 'action_required',
+                f"{len(needing_response)} sampled dispute(s) require a response.",
+                needing_response,
+            ))
+        else:
+            checks.append(build_check(
+                'disputes', 'pass',
+                f"No response required for {len(disputes)} sampled disputes."
+            ))
+
+    def inspect_webhooks():
+        endpoints = field(stripe.WebhookEndpoint.list(limit=limit), 'data', [])
+        disabled = [field(endpoint, 'id') for endpoint in endpoints if field(endpoint, 'status') == 'disabled']
+        if disabled:
+            checks.append(build_check(
+                'webhooks', 'warning', f"{len(disabled)} webhook endpoint(s) are disabled.",
+                {'webhook_endpoint_ids': disabled},
+            ))
+        elif endpoints:
+            checks.append(build_check(
+                'webhooks', 'pass', f"All {len(endpoints)} sampled webhook endpoints are enabled."
+            ))
+        else:
+            checks.append(build_check(
+                'webhooks', 'info', 'No webhook endpoints were found in this mode.'
+            ))
+
+    inspect_resource('recent_payments', 'recent payments', inspect_payments)
+    inspect_resource('billing', 'billing records', inspect_billing)
+    inspect_resource('disputes', 'disputes', inspect_disputes)
+    inspect_resource('webhooks', 'webhooks', inspect_webhooks)
+
+    summary = summarize_checkup(checks)
+    output_result({
+        'overall': summary['overall'],
+        'mode': mode,
+        'key_type': key_context['key_type'],
+        'sample_limit_per_resource': limit,
+        'summary': summary['counts'],
+        'checks': checks,
+    }, args.output_format, args.output_file)
 
 
 def serialize_balance(balance: Any) -> dict:
@@ -1445,6 +1720,8 @@ def main(argv=None):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
+  %(prog)s checkup
+  %(prog)s account status
   %(prog)s search "john@example.com"
   %(prog)s customer lookup --email john@example.com
   %(prog)s customer get cus_xxx
@@ -1468,6 +1745,12 @@ Examples:
     )
     overview_parser.add_argument('--limit', type=parse_limit, default=20)
     overview_parser.set_defaults(func=get_overview)
+
+    checkup_parser = subparsers.add_parser(
+        'checkup', help='Find account, payment, billing, dispute, and webhook issues'
+    )
+    checkup_parser.add_argument('--limit', type=parse_limit, default=20)
+    checkup_parser.set_defaults(func=get_checkup)
 
     # Account status
     account_parser = subparsers.add_parser('account', help='Stripe account status')
