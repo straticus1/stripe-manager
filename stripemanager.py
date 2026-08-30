@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import sys
+from collections import Counter
 from datetime import datetime
 from typing import Any, Optional
 
@@ -16,6 +17,10 @@ try:
 except ImportError:
     print("Error: stripe package not installed. Run: pip install stripe")
     sys.exit(1)
+
+STRIPE_ERROR = getattr(
+    stripe, 'StripeError', getattr(getattr(stripe, 'error', None), 'StripeError', Exception)
+)
 
 try:
     import yaml
@@ -36,6 +41,36 @@ def init_stripe():
     stripe.api_key = api_key
     return True
 
+
+def parse_bool(value: str) -> bool:
+    """Parse a human-friendly boolean for command-line filters."""
+    normalized = value.lower()
+    if normalized in ('true', '1', 'yes', 'y'):
+        return True
+    if normalized in ('false', '0', 'no', 'n'):
+        return False
+    raise argparse.ArgumentTypeError("expected true or false")
+
+
+def parse_limit(value: str) -> int:
+    """Validate Stripe's supported page-size range."""
+    try:
+        limit = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected an integer from 1 to 100")
+    if not 1 <= limit <= 100:
+        raise argparse.ArgumentTypeError("expected an integer from 1 to 100")
+    return limit
+
+
+def field(obj: Any, name: str, default: Any = None) -> Any:
+    """Read a Stripe object or dictionary field without assuming it exists."""
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
 # ============================================================================
 # Output Formatting
 # ============================================================================
@@ -44,13 +79,27 @@ def format_timestamp(ts: Optional[int]) -> str:
     """Convert Unix timestamp to readable date."""
     if ts is None:
         return "N/A"
-    return datetime.fromtimestamp(ts).strftime('%Y-%m-%d %H:%M:%S')
+    return datetime.fromtimestamp(ts).astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')
 
 def format_amount(amount: Optional[int], currency: str = 'usd') -> str:
     """Format amount in cents to currency string."""
     if amount is None:
         return "N/A"
     return f"{amount / 100:.2f} {currency.upper()}"
+
+
+def status_counts(objects: Any) -> dict:
+    """Count raw Stripe status values in a list response."""
+    return dict(Counter(field(item, 'status', 'unknown') for item in field(objects, 'data', [])))
+
+
+def api_error_message(exc: Exception) -> str:
+    """Return an actionable API error without exposing credentials or internals."""
+    message = field(exc, 'user_message') or str(exc) or exc.__class__.__name__
+    request_id = field(exc, 'request_id')
+    if request_id:
+        message = f"{message} (Stripe request {request_id})"
+    return message
 
 def format_status(status: str) -> str:
     """Format status with visual indicator."""
@@ -168,7 +217,7 @@ def get_product(args):
             'id': price.id,
             'active': price.active,
             'currency': price.currency,
-            'unit_amount': format_amount(price.unit_amount, price.currency) if price.unit_amount else 'N/A',
+            'unit_amount': format_amount(price.unit_amount, price.currency),
             'type': price.type,
             'nickname': price.nickname or '',
         }
@@ -235,7 +284,7 @@ def list_prices(args):
             'product': p.product,
             'active': p.active,
             'currency': p.currency,
-            'unit_amount': format_amount(p.unit_amount, p.currency) if p.unit_amount else 'N/A',
+            'unit_amount': format_amount(p.unit_amount, p.currency),
             'type': p.type,
             'nickname': p.nickname or '',
         }
@@ -257,7 +306,7 @@ def get_price(args):
         'product_id': price.product.id if hasattr(price.product, 'id') else price.product,
         'product_name': price.product.name if hasattr(price.product, 'name') else 'N/A',
         'currency': price.currency,
-        'unit_amount': format_amount(price.unit_amount, price.currency) if price.unit_amount else None,
+        'unit_amount': format_amount(price.unit_amount, price.currency),
         'type': price.type,
         'billing_scheme': price.billing_scheme,
         'nickname': price.nickname,
@@ -296,7 +345,7 @@ def set_price(args):
     result = {
         'id': price.id,
         'product': price.product,
-        'unit_amount': format_amount(price.unit_amount, price.currency) if price.unit_amount else 'N/A',
+        'unit_amount': format_amount(price.unit_amount, price.currency),
     }
     output_result(result, args.output_format, args.output_file)
 
@@ -464,7 +513,7 @@ def get_subscription(args):
             'id': item.id,
             'price_id': item.price.id,
             'price_nickname': item.price.nickname,
-            'unit_amount': format_amount(item.price.unit_amount, item.price.currency) if item.price.unit_amount else 'N/A',
+            'unit_amount': format_amount(item.price.unit_amount, item.price.currency),
             'quantity': item.quantity,
         }
         if item.price.recurring:
@@ -545,7 +594,7 @@ def get_invoice(args):
         'amount_paid': format_amount(invoice.amount_paid, invoice.currency),
         'amount_remaining': format_amount(invoice.amount_remaining, invoice.currency),
         'subtotal': format_amount(invoice.subtotal, invoice.currency),
-        'tax': format_amount(invoice.tax, invoice.currency) if invoice.tax else 'N/A',
+        'tax': format_amount(invoice.tax, invoice.currency),
         'total': format_amount(invoice.total, invoice.currency),
         'created': format_timestamp(invoice.created),
         'due_date': format_timestamp(invoice.due_date) if invoice.due_date else 'N/A',
@@ -898,7 +947,7 @@ def get_coupon(args):
         'name': coupon.name,
         'valid': coupon.valid,
         'percent_off': coupon.percent_off,
-        'amount_off': format_amount(coupon.amount_off, coupon.currency) if coupon.amount_off else None,
+        'amount_off': format_amount(coupon.amount_off, coupon.currency),
         'currency': coupon.currency,
         'duration': coupon.duration,
         'duration_in_months': coupon.duration_in_months,
@@ -1057,6 +1106,173 @@ def get_dispute(args):
     output_result(result, args.output_format, args.output_file)
 
 # ============================================================================
+# Account and Support Overview Commands
+# ============================================================================
+
+def serialize_account_status(account: Any) -> dict:
+    """Build a support-safe account capability and verification summary."""
+    requirements = field(account, 'requirements', {}) or {}
+    currently_due = list(field(requirements, 'currently_due', []) or [])
+    eventually_due = list(field(requirements, 'eventually_due', []) or [])
+    past_due = list(field(requirements, 'past_due', []) or [])
+    pending_verification = list(field(requirements, 'pending_verification', []) or [])
+    disabled_reason = field(requirements, 'disabled_reason')
+    charges_enabled = field(account, 'charges_enabled')
+    payouts_enabled = field(account, 'payouts_enabled')
+    details_submitted = field(account, 'details_submitted')
+
+    if (
+        disabled_reason
+        or details_submitted is False
+        or charges_enabled is False
+        or payouts_enabled is False
+    ):
+        health = 'action_required'
+    elif currently_due or past_due:
+        health = 'warning'
+    elif charges_enabled is True and payouts_enabled is True:
+        health = 'healthy'
+    else:
+        health = 'unknown'
+
+    requirement_errors = []
+    for error in field(requirements, 'errors', []) or []:
+        requirement_errors.append({
+            'requirement': field(error, 'requirement'),
+            'code': field(error, 'code'),
+            'reason': field(error, 'reason'),
+        })
+
+    business_profile = field(account, 'business_profile', {}) or {}
+    capabilities = field(account, 'capabilities', {}) or {}
+    if hasattr(capabilities, 'to_dict'):
+        capabilities = capabilities.to_dict()
+    else:
+        capabilities = dict(capabilities) if capabilities else {}
+
+    return {
+        'health': health,
+        'id': field(account, 'id'),
+        'business_name': field(business_profile, 'name'),
+        'country': field(account, 'country'),
+        'default_currency': field(account, 'default_currency'),
+        'account_type': field(account, 'type'),
+        'details_submitted': details_submitted,
+        'charges_enabled': charges_enabled,
+        'payouts_enabled': payouts_enabled,
+        'capabilities': capabilities,
+        'requirements': {
+            'disabled_reason': disabled_reason,
+            'current_deadline': format_timestamp(field(requirements, 'current_deadline')),
+            'currently_due': currently_due,
+            'past_due': past_due,
+            'pending_verification': pending_verification,
+            'eventually_due': eventually_due,
+            'errors': requirement_errors,
+        },
+    }
+
+
+def get_account_status(args):
+    """Show whether the Stripe account can charge and receive payouts."""
+    init_stripe()
+    account = stripe.Account.retrieve()
+    output_result(serialize_account_status(account), args.output_format, args.output_file)
+
+
+def serialize_balance(balance: Any) -> dict:
+    """Serialize available and pending balances."""
+    result = {'available': [], 'pending': []}
+    for bucket in ('available', 'pending'):
+        for amount in field(balance, bucket, []) or []:
+            currency = field(amount, 'currency', 'usd')
+            result[bucket].append({
+                'amount': format_amount(field(amount, 'amount'), currency),
+                'currency': currency,
+            })
+    return result
+
+
+def overview_section(name: str, callback) -> dict:
+    """Collect one overview section while allowing restricted keys to continue."""
+    try:
+        return {'available': True, 'data': callback()}
+    except Exception as exc:
+        return {
+            'available': False,
+            'error': f"Unable to read {name}: {api_error_message(exc)}",
+        }
+
+
+def get_overview(args):
+    """Show a compact, read-only operational snapshot for support teams."""
+    init_stripe()
+    limit = args.limit
+
+    def catalog():
+        products = stripe.Product.list(limit=limit)
+        prices = stripe.Price.list(limit=limit)
+        product_data = field(products, 'data', [])
+        price_data = field(prices, 'data', [])
+        return {
+            'products_sampled': len(product_data),
+            'active_products': sum(field(p, 'active') is True for p in product_data),
+            'prices_sampled': len(price_data),
+            'active_prices': sum(field(p, 'active') is True for p in price_data),
+            'more_products_available': bool(field(products, 'has_more', False)),
+            'more_prices_available': bool(field(prices, 'has_more', False)),
+        }
+
+    def billing():
+        subscriptions = stripe.Subscription.list(status='all', limit=limit)
+        invoices = stripe.Invoice.list(limit=limit)
+        return {
+            'subscriptions_sampled': len(field(subscriptions, 'data', [])),
+            'subscription_statuses': status_counts(subscriptions),
+            'invoices_sampled': len(field(invoices, 'data', [])),
+            'invoice_statuses': status_counts(invoices),
+            'more_subscriptions_available': bool(field(subscriptions, 'has_more', False)),
+            'more_invoices_available': bool(field(invoices, 'has_more', False)),
+        }
+
+    def payments():
+        intents = stripe.PaymentIntent.list(limit=limit)
+        disputes = stripe.Dispute.list(limit=limit)
+        return {
+            'payment_intents_sampled': len(field(intents, 'data', [])),
+            'payment_statuses': status_counts(intents),
+            'disputes_sampled': len(field(disputes, 'data', [])),
+            'dispute_statuses': status_counts(disputes),
+            'more_payments_available': bool(field(intents, 'has_more', False)),
+            'more_disputes_available': bool(field(disputes, 'has_more', False)),
+        }
+
+    def webhooks():
+        endpoints = stripe.WebhookEndpoint.list(limit=limit)
+        endpoint_data = field(endpoints, 'data', [])
+        return {
+            'endpoints_sampled': len(endpoint_data),
+            'status_counts': dict(Counter(field(item, 'status', 'unknown') for item in endpoint_data)),
+            'more_endpoints_available': bool(field(endpoints, 'has_more', False)),
+        }
+
+    result = {
+        'snapshot_limit_per_resource': limit,
+        'note': 'Counts describe the latest sampled records, not all-time totals.',
+        'account': overview_section(
+            'account status', lambda: serialize_account_status(stripe.Account.retrieve())
+        ),
+        'balance': overview_section(
+            'balance', lambda: serialize_balance(stripe.Balance.retrieve())
+        ),
+        'catalog': overview_section('products and prices', catalog),
+        'billing': overview_section('subscriptions and invoices', billing),
+        'payments': overview_section('payments and disputes', payments),
+        'webhooks': overview_section('webhooks', webhooks),
+    }
+    output_result(result, args.output_format, args.output_file)
+
+# ============================================================================
 # Balance Commands
 # ============================================================================
 
@@ -1066,24 +1282,7 @@ def get_balance(args):
 
     balance = stripe.Balance.retrieve()
 
-    result = {
-        'available': [],
-        'pending': [],
-    }
-
-    for b in balance.available:
-        result['available'].append({
-            'amount': format_amount(b.amount, b.currency),
-            'currency': b.currency,
-        })
-
-    for b in balance.pending:
-        result['pending'].append({
-            'amount': format_amount(b.amount, b.currency),
-            'currency': b.currency,
-        })
-
-    output_result(result, args.output_format, args.output_file)
+    output_result(serialize_balance(balance), args.output_format, args.output_file)
 
 def list_balance_transactions(args):
     """List balance transactions."""
@@ -1136,7 +1335,7 @@ def list_plan_groups(args):
                 price_info = {
                     'price_id': price.id,
                     'nickname': price.nickname or '',
-                    'unit_amount': format_amount(price.unit_amount, price.currency) if price.unit_amount else 'N/A',
+                    'unit_amount': format_amount(price.unit_amount, price.currency),
                     'currency': price.currency,
                 }
                 if price.recurring:
@@ -1217,7 +1416,30 @@ def search(args):
 # Main CLI
 # ============================================================================
 
-def main():
+def normalize_global_options(argv: list) -> list:
+    """Allow output options before or after nested commands."""
+    global_args = []
+    command_args = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg in ('-o', '--output-file', '-os', '--output-format'):
+            if index + 1 >= len(argv):
+                command_args.append(arg)
+                index += 1
+                continue
+            global_args.extend((arg, argv[index + 1]))
+            index += 2
+        elif arg.startswith('--output-file=') or arg.startswith('--output-format='):
+            global_args.append(arg)
+            index += 1
+        else:
+            command_args.append(arg)
+            index += 1
+    return global_args + command_args
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(
         description='Stripe Manager CLI - Tool for L1/L2 support teams',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1240,6 +1462,21 @@ Examples:
 
     subparsers = parser.add_subparsers(dest='command', help='Commands')
 
+    # Operational snapshot
+    overview_parser = subparsers.add_parser(
+        'overview', help='Read-only support snapshot across key Stripe resources'
+    )
+    overview_parser.add_argument('--limit', type=parse_limit, default=20)
+    overview_parser.set_defaults(func=get_overview)
+
+    # Account status
+    account_parser = subparsers.add_parser('account', help='Stripe account status')
+    account_sub = account_parser.add_subparsers(dest='subcommand')
+    account_status = account_sub.add_parser(
+        'status', help='Show charge, payout, capability, and verification status'
+    )
+    account_status.set_defaults(func=get_account_status)
+
     # Search command
     search_parser = subparsers.add_parser('search', help='Universal search')
     search_parser.add_argument('query', help='Search query (email, name, or Stripe ID)')
@@ -1250,8 +1487,8 @@ Examples:
     products_sub = products_parser.add_subparsers(dest='subcommand')
 
     prod_list = products_sub.add_parser('list', help='List products')
-    prod_list.add_argument('--limit', type=int, default=20)
-    prod_list.add_argument('--active', type=bool, default=None)
+    prod_list.add_argument('--limit', type=parse_limit, default=20)
+    prod_list.add_argument('--active', type=parse_bool, default=None)
     prod_list.set_defaults(func=list_products)
 
     prod_get = products_sub.add_parser('get', help='Get product details')
@@ -1270,8 +1507,8 @@ Examples:
 
     price_list = prices_sub.add_parser('list', help='List prices')
     price_list.add_argument('--product', dest='product_id', help='Filter by product')
-    price_list.add_argument('--active', type=bool, default=None)
-    price_list.add_argument('--limit', type=int, default=20)
+    price_list.add_argument('--active', type=parse_bool, default=None)
+    price_list.add_argument('--limit', type=parse_limit, default=20)
     price_list.set_defaults(func=list_prices)
 
     price_get = prices_sub.add_parser('get', help='Get price details')
@@ -1306,7 +1543,7 @@ Examples:
     sub_list.add_argument('--customer', dest='customer_id', help='Filter by customer')
     sub_list.add_argument('--status', choices=['active', 'canceled', 'past_due', 'unpaid', 'trialing', 'all'])
     sub_list.add_argument('--price', dest='price_id', help='Filter by price')
-    sub_list.add_argument('--limit', type=int, default=20)
+    sub_list.add_argument('--limit', type=parse_limit, default=20)
     sub_list.set_defaults(func=list_subscriptions)
 
     sub_get = sub_sub.add_parser('get', help='Get subscription details')
@@ -1321,7 +1558,7 @@ Examples:
     inv_list.add_argument('--customer', dest='customer_id', help='Filter by customer')
     inv_list.add_argument('--subscription', dest='subscription_id', help='Filter by subscription')
     inv_list.add_argument('--status', choices=['draft', 'open', 'paid', 'void', 'uncollectible'])
-    inv_list.add_argument('--limit', type=int, default=20)
+    inv_list.add_argument('--limit', type=parse_limit, default=20)
     inv_list.set_defaults(func=list_invoices)
 
     inv_get = inv_sub.add_parser('get', help='Get invoice details')
@@ -1334,7 +1571,7 @@ Examples:
 
     pay_charges = pay_sub.add_parser('charges', help='List charges')
     pay_charges.add_argument('--customer', dest='customer_id', help='Filter by customer')
-    pay_charges.add_argument('--limit', type=int, default=20)
+    pay_charges.add_argument('--limit', type=parse_limit, default=20)
     pay_charges.set_defaults(func=list_charges)
 
     pay_charge = pay_sub.add_parser('charge', help='Get charge details')
@@ -1343,7 +1580,7 @@ Examples:
 
     pay_intents = pay_sub.add_parser('intents', help='List payment intents')
     pay_intents.add_argument('--customer', dest='customer_id', help='Filter by customer')
-    pay_intents.add_argument('--limit', type=int, default=20)
+    pay_intents.add_argument('--limit', type=parse_limit, default=20)
     pay_intents.set_defaults(func=list_payment_intents)
 
     pay_diagnose = pay_sub.add_parser('diagnose', help='Diagnose failed payment')
@@ -1355,7 +1592,7 @@ Examples:
     coupon_sub = coupon_parser.add_subparsers(dest='subcommand')
 
     coupon_list = coupon_sub.add_parser('list', help='List coupons')
-    coupon_list.add_argument('--limit', type=int, default=20)
+    coupon_list.add_argument('--limit', type=parse_limit, default=20)
     coupon_list.set_defaults(func=list_coupons)
 
     coupon_get = coupon_sub.add_parser('get', help='Get coupon details')
@@ -1368,7 +1605,7 @@ Examples:
 
     refund_list = refund_sub.add_parser('list', help='List refunds')
     refund_list.add_argument('--charge', dest='charge_id', help='Filter by charge')
-    refund_list.add_argument('--limit', type=int, default=20)
+    refund_list.add_argument('--limit', type=parse_limit, default=20)
     refund_list.set_defaults(func=list_refunds)
 
     # Dispute commands
@@ -1376,7 +1613,7 @@ Examples:
     dispute_sub = dispute_parser.add_subparsers(dest='subcommand')
 
     dispute_list = dispute_sub.add_parser('list', help='List disputes')
-    dispute_list.add_argument('--limit', type=int, default=20)
+    dispute_list.add_argument('--limit', type=parse_limit, default=20)
     dispute_list.set_defaults(func=list_disputes)
 
     dispute_get = dispute_sub.add_parser('get', help='Get dispute details')
@@ -1389,7 +1626,7 @@ Examples:
 
     event_list = event_sub.add_parser('list', help='List recent events')
     event_list.add_argument('--type', help='Filter by event type')
-    event_list.add_argument('--limit', type=int, default=20)
+    event_list.add_argument('--limit', type=parse_limit, default=20)
     event_list.set_defaults(func=list_events)
 
     event_get = event_sub.add_parser('get', help='Get event details')
@@ -1397,7 +1634,7 @@ Examples:
     event_get.set_defaults(func=get_event)
 
     event_webhooks = event_sub.add_parser('webhooks', help='List webhook endpoints')
-    event_webhooks.add_argument('--limit', type=int, default=20)
+    event_webhooks.add_argument('--limit', type=parse_limit, default=20)
     event_webhooks.set_defaults(func=list_webhooks)
 
     # Balance commands
@@ -1409,8 +1646,16 @@ Examples:
 
     balance_tx = balance_sub.add_parser('transactions', help='List balance transactions')
     balance_tx.add_argument('--type', help='Filter by type')
-    balance_tx.add_argument('--limit', type=int, default=20)
+    balance_tx.add_argument('--limit', type=parse_limit, default=20)
     balance_tx.set_defaults(func=list_balance_transactions)
+
+    # Discoverable alias for support teams looking for account transactions
+    transactions_parser = subparsers.add_parser(
+        'transactions', help='List recent account balance transactions'
+    )
+    transactions_parser.add_argument('--type', help='Filter by transaction type')
+    transactions_parser.add_argument('--limit', type=parse_limit, default=20)
+    transactions_parser.set_defaults(func=list_balance_transactions)
 
     # Plan groups
     pg_parser = subparsers.add_parser('plan-groups', help='List products with their prices (plan groups)')
@@ -1425,7 +1670,7 @@ Examples:
     parser.add_argument('-p', '--price', dest='legacy_price')
     parser.add_argument('-pg', '--plan-group', dest='legacy_plan_group', action='store_true')
 
-    args = parser.parse_args()
+    args = parser.parse_args(normalize_global_options(list(argv) if argv is not None else sys.argv[1:]))
 
     # Handle legacy commands
     if args.list_products:
@@ -1439,9 +1684,19 @@ Examples:
         return
 
     if hasattr(args, 'func'):
-        args.func(args)
+        try:
+            args.func(args)
+        except STRIPE_ERROR as exc:
+            print(f"Stripe API error: {api_error_message(exc)}", file=sys.stderr)
+            return 1
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
     else:
         parser.print_help()
+        return 0
+
+    return 0
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

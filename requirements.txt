@@ -1,2 +1,4 @@
-stripe>=7.0.0
-pyyaml>=6.0
+# The implementation and fixtures target Stripe's 2023-era v7 API shape.
+# Stripe SDK major versions pin different, potentially breaking API versions.
+stripe>=7.8.0,<8.0.0
+pyyaml>=6.0,<7.0

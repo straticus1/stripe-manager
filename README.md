@@ -1,6 +1,14 @@
 # Stripe Manager CLI
 
-A command-line tool for L1/L2 support teams to troubleshoot Stripe products, pricing, customers, subscriptions, and payments.
+A command-line tool for L1/L2 support teams to inspect Stripe account health,
+products/services, pricing, customers, subscriptions, invoices, payments, and
+balance transactions.
+
+The overview, status, and inspection commands are read-only. Stripe still
+enforces the permissions of the API key supplied to the tool, so use a
+restricted key with only the read permissions your support role requires.
+Never commit a key or paste one into a ticket. The `products set` and `prices
+set` commands do write to Stripe and should not be available to L1/L2 keys.
 
 ## Installation
 
@@ -18,6 +26,10 @@ export STRIPE_API_KEY=sk_live_xxx   # Production
 export STRIPE_API_KEY=sk_test_xxx   # Test mode
 ```
 
+For L1/L2 use, prefer a restricted key (`rk_...`) configured in Stripe with
+read access to the resources the team needs. Missing permissions are reported
+per section by `overview`, allowing the other sections to remain useful.
+
 ## Usage
 
 ```bash
@@ -30,6 +42,31 @@ export STRIPE_API_KEY=sk_test_xxx   # Test mode
 |--------|-------------|
 | `-o, --output-file` | Write output to file |
 | `-os, --output-format` | Output format: `json`, `yaml`, or `text` (default) |
+
+Output options may appear before or after a nested command.
+
+### Support Overview
+
+Get a compact snapshot of account status, balances, catalog, billing,
+payments/disputes, and webhook health:
+
+```bash
+./stripemanager.py overview
+./stripemanager.py overview --limit 50 --output-format json
+```
+
+The overview uses a sample of the latest records (20 per resource by default),
+not all-time totals. Each section says whether more records are available.
+
+### Account Status
+
+Show whether charges and payouts are enabled, capability states, and any
+verification requirements or deadlines:
+
+```bash
+./stripemanager.py account status
+./stripemanager.py account status -os json
+```
 
 ## Commands
 
@@ -148,6 +185,12 @@ View products organized with their associated prices:
 ./stripemanager.py balance transactions [--type <type>]
 ```
 
+The transaction list also has a more discoverable top-level alias:
+
+```bash
+./stripemanager.py transactions [--type charge] [--limit 50]
+```
+
 ## Examples
 
 ### Common Support Scenarios
@@ -180,6 +223,9 @@ View products organized with their associated prices:
 ```bash
 ./stripemanager.py customer get cus_xxxxx -os json -o customer_data.json
 ```
+
+If a command fails, the CLI prints a concise error and includes Stripe's
+request ID when available so L2 can correlate it with Dashboard/API logs.
 
 ## Output Formats
 
